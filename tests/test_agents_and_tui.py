@@ -117,6 +117,7 @@ async def test_offline_mode_replayed_tags_and_budget() -> None:
 @pytest.mark.asyncio
 async def test_auto_offline_fallback_without_api_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     """ForensicAgents(offline=False) auto-falls back to offline=True when no API key is configured."""
+    monkeypatch.setattr(agents, "load_dotenv_if_present", lambda *a, **kw: [])
     for env_var in (
         "GITNECRO_MODEL",
         "OPENAI_API_KEY",
@@ -134,6 +135,34 @@ async def test_auto_offline_fallback_without_api_keys(monkeypatch: pytest.Monkey
     repro = await fa.synthesize_reproducer(DEFAULT_DEMO_SYMPTOM, "shop_checkout.pricing")
     assert repro.replayed is True
     assert "[REPLAYED]" in repro.rationale
+
+
+def test_dotenv_loader_and_gemini_model_string(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """load_dotenv_if_present parses .env files and GEMINI_API_KEY resolves to google:gemini-2.5-flash."""
+    from pydantic_ai.models import infer_model
+
+    for env_var in (
+        "GITNECRO_MODEL",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text('# comment\nexport GEMINI_API_KEY="fake-test-key"\n', encoding="utf-8")
+
+    loaded = agents.load_dotenv_if_present([tmp_path])
+    assert env_file.resolve() in loaded
+    assert os.environ.get("GEMINI_API_KEY") == "fake-test-key"
+
+    detected = agents._detect_configured_model()
+    assert detected == "google:gemini-2.5-flash"
+    model = infer_model(detected)
+    assert model is not None
 
 
 @pytest.mark.asyncio

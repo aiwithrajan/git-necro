@@ -359,6 +359,7 @@ class RealForensicBackend:
                 model_name=session.model_name,
                 budget=session.budget,
             )
+            session.offline = session.agents.offline
 
     async def close_session(self, session: ForensicSessionState) -> None:
         """Clean up ephemeral /tmp/gitnecro-wt-* worktree and external repro directory."""
@@ -381,7 +382,7 @@ class RealForensicBackend:
                 shutil.rmtree(self._repro_dir, ignore_errors=True)
             self._repro_dir = None
 
-    async def _collect_head_context(self, repo_path: Path, max_chars: int = 8000) -> str:
+    async def _collect_head_context(self, repo_path: Path, max_chars: int = 24000) -> str:
         """Read Python source snippets at HEAD via read-only git show (never mutating workspace)."""
         try:
             tree_list = await _run_git_readonly(repo_path, "ls-tree", "-r", "--name-only", "HEAD")
@@ -402,7 +403,7 @@ class RealForensicBackend:
                 content = await _run_git_readonly(repo_path, "show", f"HEAD:{rel_path}")
             except Exception:
                 continue
-            chunk = f"--- {rel_path} ---\n{content[:2500]}\n"
+            chunk = f"--- {rel_path} ---\n{content[:6000]}\n"
             if total_len + len(chunk) > max_chars:
                 break
             snippets.append(chunk)
@@ -1549,7 +1550,14 @@ async def _run_headless_hunt(
         integrity_verified=snap.integrity_verified,
     )
 
-    mode_badge = "[bold yellow][OFFLINE REPLAY MODE][/]" if offline else "[bold green][ONLINE MODE][/]"
+    effective_agents = ForensicAgents(offline=offline, model_name=model_name, budget=session.budget)
+    session.agents = effective_agents
+    session.offline = effective_agents.offline
+    mode_badge = (
+        "[bold yellow][OFFLINE REPLAY MODE][/]"
+        if session.offline
+        else f"[bold green][ONLINE MODE: {effective_agents.model_name}][/]"
+    )
     console.print(
         Panel(
             f"Repo: {session.repo_path}\n"

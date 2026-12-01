@@ -33,8 +33,8 @@ REPRO_TIMEOUT_SECONDS = 30.0
 _API_KEY_ENV_VARS: tuple[tuple[str, str], ...] = (
     ("OPENAI_API_KEY", "openai:gpt-4o-mini"),
     ("ANTHROPIC_API_KEY", "anthropic:claude-3-5-haiku-latest"),
-    ("GEMINI_API_KEY", "google-gla:gemini-2.5-flash"),
-    ("GOOGLE_API_KEY", "google-gla:gemini-2.5-flash"),
+    ("GEMINI_API_KEY", "google:gemini-2.5-flash"),
+    ("GOOGLE_API_KEY", "google:gemini-2.5-flash"),
     ("GROQ_API_KEY", "groq:llama-3.3-70b-versatile"),
     ("MISTRAL_API_KEY", "mistral:mistral-small-latest"),
     ("OPENROUTER_API_KEY", "openrouter:openai/gpt-4o-mini"),
@@ -112,8 +112,45 @@ class GateCheckResult(BaseModel):
     failure_reason: str | None = None
 
 
+def load_dotenv_if_present(search_dirs: tuple[Path, ...] | list[Path] | None = None) -> list[Path]:
+    """Load KEY=VALUE pairs from ``.env`` files if present without overwriting existing env vars."""
+    candidates = list(search_dirs) if search_dirs is not None else [
+        Path.cwd(),
+        Path(__file__).resolve().parents[2],
+    ]
+    loaded: list[Path] = []
+    seen: set[Path] = set()
+    for base_dir in candidates:
+        env_path = Path(base_dir) / ".env"
+        try:
+            resolved = env_path.resolve()
+        except OSError:
+            resolved = env_path
+        if resolved in seen or not env_path.is_file():
+            continue
+        seen.add(resolved)
+        for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export ") :].strip()
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+                val = val[1:-1]
+            if key:
+                os.environ.setdefault(key, val)
+        loaded.append(resolved)
+    return loaded
+
+
 def _detect_configured_model() -> str | None:
     """Return a default pydantic-ai model identifier if an API key env var is set."""
+    load_dotenv_if_present()
     explicit = os.environ.get("GITNECRO_MODEL", "").strip()
     if explicit:
         return explicit
