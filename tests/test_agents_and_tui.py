@@ -586,3 +586,66 @@ async def test_end_to_end_headless_hunt_and_workspace_patch_apply_undo() -> None
             assert head_after == info.head_sha
     finally:
         shutil.rmtree(demo_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_kiro_governance_summary_and_intake_panel(tmp_path: Path) -> None:
+    """IntakeScreen dynamically loads .kiro/ specs, steering rules, and enabled hooks."""
+    # 1. Verify live repo .kiro/ summary
+    repo_root = Path(__file__).resolve().parents[1]
+    live_gov = tui.load_kiro_governance_summary(kiro_dir=repo_root / ".kiro")
+    assert "forensic-debugger" in live_gov.spec_label
+    assert "All Milestones Verified" in live_gov.spec_label
+    assert "git-internals-rules.md" in live_gov.steering_rules
+    assert "agent-safety.md" in live_gov.steering_rules
+    assert "property-tests-on-save" in live_gov.armed_hooks
+    assert "spec-sync-kiro-tracking" in live_gov.armed_hooks
+
+    # 2. Verify dynamic parsing of partial progress and disabled hooks
+    custom_kiro = tmp_path / ".kiro"
+    (custom_kiro / "specs" / "custom-spec").mkdir(parents=True)
+    (custom_kiro / "specs" / "custom-spec" / "tasks.md").write_text(
+        "- [x] Task one\n- [ ] Task two\n", encoding="utf-8"
+    )
+    (custom_kiro / "steering").mkdir()
+    (custom_kiro / "steering" / "custom-rule.md").write_text("# rule\n", encoding="utf-8")
+    (custom_kiro / "hooks").mkdir()
+    (custom_kiro / "hooks" / "enabled-hook.kiro.hook").write_text(
+        '{"enabled": true, "name": "Enabled"}', encoding="utf-8"
+    )
+    (custom_kiro / "hooks" / "disabled-hook.kiro.hook").write_text(
+        '{"enabled": false, "name": "Disabled"}', encoding="utf-8"
+    )
+    custom_gov = tui.load_kiro_governance_summary(kiro_dir=custom_kiro)
+    assert custom_gov.spec_label == "Spec: custom-spec [1/2 Tasks Complete]"
+    assert custom_gov.steering_rules == ("custom-rule.md",)
+    assert custom_gov.armed_hooks == ("enabled-hook",)
+
+    # 3. Verify IntakeScreen mounts and renders #intake-kiro panel cleanly
+    backend = _FakeTUIBackend(tmp_path)
+    app = GitNecroApp(
+        repo_path=tmp_path,
+        offline=True,
+        auto_advance=False,
+        stage_delay=0.0,
+        auto_start=False,
+        backend=backend,
+    )
+    async with app.run_test(size=(120, 44)) as pilot:
+        await pilot.pause()
+        assert isinstance(app.screen, IntakeScreen)
+        kiro_widget = app.screen.query_one("#intake-kiro", tui.Static)
+        from io import StringIO
+        from rich.console import Console
+
+        buf = StringIO()
+        Console(file=buf, width=120).print(kiro_widget.content)
+        panel_text = buf.getvalue()
+        assert "Kiro Governance & Contracts" in panel_text
+        assert "forensic-debugger" in panel_text
+        assert "git-internals-rules.md" in panel_text
+        assert "agent-safety.md" in panel_text
+        assert "property-tests-on-save" in panel_text
+        assert "spec-sync-kiro-tracking" in panel_text
+        svg = app.export_screenshot()
+        assert "forensic-debugger" in svg

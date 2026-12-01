@@ -18,8 +18,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import importlib.util
 import inspect
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -39,6 +41,7 @@ from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches
 from textual.screen import ModalScreen, Screen
 from textual.widgets import Button, DataTable, Footer, Header, Input, Label, Static
 
@@ -717,6 +720,103 @@ def _format_commit_timestamp(ts: int) -> str:
         return str(ts)
 
 
+@dataclass(frozen=True)
+class KiroGovernanceSummary:
+    """Dynamic governance telemetry loaded from ``.kiro/`` specs, steering, and hooks."""
+
+    kiro_dir: Path | None
+    spec_label: str
+    steering_rules: tuple[str, ...]
+    armed_hooks: tuple[str, ...]
+
+
+def _resolve_kiro_dir(repo_path: Path | None = None, explicit_kiro: Path | None = None) -> Path | None:
+    """Locate the ``.kiro`` governance directory from explicit path, CWD, package root, or target repo."""
+    candidates: list[Path] = []
+    if explicit_kiro is not None:
+        candidates.append(explicit_kiro)
+    candidates.extend(
+        [
+            Path.cwd() / ".kiro",
+            Path(__file__).resolve().parents[2] / ".kiro",
+        ]
+    )
+    if repo_path is not None:
+        candidates.append(Path(repo_path) / ".kiro")
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def load_kiro_governance_summary(
+    repo_path: Path | None = None,
+    kiro_dir: Path | None = None,
+) -> KiroGovernanceSummary:
+    """Read ``.kiro/specs/*/tasks.md``, ``.kiro/steering/``, and ``.kiro/hooks/`` dynamically."""
+    resolved = _resolve_kiro_dir(repo_path=repo_path, explicit_kiro=kiro_dir)
+    if resolved is None:
+        return KiroGovernanceSummary(
+            kiro_dir=None,
+            spec_label="Spec: none detected (.kiro/ absent)",
+            steering_rules=(),
+            armed_hooks=(),
+        )
+
+    # 1. Active spec progress from .kiro/specs/<name>/tasks.md
+    spec_label = "Spec: none detected"
+    specs_dir = resolved / "specs"
+    if specs_dir.is_dir():
+        preferred = specs_dir / "forensic-debugger" / "tasks.md"
+        task_files = [preferred] if preferred.is_file() else sorted(specs_dir.glob("*/tasks.md"))
+        for tasks_md in task_files:
+            if not tasks_md.is_file():
+                continue
+            spec_name = tasks_md.parent.name
+            text = tasks_md.read_text(encoding="utf-8", errors="replace")
+            done_count = len(re.findall(r"^\s*[-*]\s+\[[xX]\]", text, flags=re.MULTILINE))
+            open_count = len(re.findall(r"^\s*[-*]\s+\[ \]", text, flags=re.MULTILINE))
+            total = done_count + open_count
+            if total > 0 and open_count == 0:
+                spec_label = f"Spec: {spec_name} [All Milestones Verified ({done_count}/{total})]"
+            elif total > 0:
+                spec_label = f"Spec: {spec_name} [{done_count}/{total} Tasks Complete]"
+            else:
+                spec_label = f"Spec: {spec_name} [Active]"
+            break
+
+    # 2. Active steering rules from .kiro/steering/*.md
+    steering_dir = resolved / "steering"
+    steering_rules: list[str] = []
+    if steering_dir.is_dir():
+        steering_rules = sorted(p.name for p in steering_dir.glob("*.md") if p.is_file())
+
+    # 3. Armed hooks from .kiro/hooks/*.kiro.hook (or *.json)
+    hooks_dir = resolved / "hooks"
+    armed_hooks: list[str] = []
+    if hooks_dir.is_dir():
+        hook_files = sorted(
+            [p for p in hooks_dir.iterdir() if p.is_file() and (p.name.endswith(".kiro.hook") or p.suffix == ".json")],
+            key=lambda p: p.name,
+        )
+        for hook_path in hook_files:
+            hook_id = hook_path.name.removesuffix(".kiro.hook").removesuffix(".json")
+            try:
+                payload = json.loads(hook_path.read_text(encoding="utf-8"))
+                enabled = bool(payload.get("enabled", True))
+            except Exception:
+                enabled = True
+            if enabled:
+                armed_hooks.append(hook_id)
+
+    return KiroGovernanceSummary(
+        kiro_dir=resolved,
+        spec_label=spec_label,
+        steering_rules=tuple(steering_rules),
+        armed_hooks=tuple(armed_hooks),
+    )
+
+
 # ---------------------------------------------------------------------------
 # 5-Screen Textual Application
 # ---------------------------------------------------------------------------
@@ -735,6 +835,7 @@ class IntakeScreen(Screen[None]):
         with VerticalScroll(id="intake-scroll"):
             yield Static("", id="intake-banner")
             yield Static("", id="intake-metadata")
+            yield Static("", id="intake-kiro")
             yield Label("Bug Symptom / Failing Assertion:", id="symptom-label")
             yield Input(
                 value="",
@@ -753,8 +854,12 @@ class IntakeScreen(Screen[None]):
         symptom_input.focus()
 
     def refresh_intake(self) -> None:
-        """Render raw .git/objects telemetry and offline banner."""
-        if not self.is_mounted:
+        """Render raw .git/objects telemetry, Kiro governance contracts, and offline banner."""
+        if not self.is_attached:
+            return
+        try:
+            banner_widget = self.query_one("#intake-banner", Static)
+        except NoMatches:
             return
         session = self.app.session
         mode_badge = "[OFFLINE REPLAY MODE]" if session.offline else "[ONLINE LLM MODE]"
@@ -762,8 +867,25 @@ class IntakeScreen(Screen[None]):
         banner_text = Text()
         banner_text.append("GitNecro — Forensic Time-Travel Debugger  ", style="bold magenta")
         banner_text.append(mode_badge, style=mode_style)
-        self.query_one("#intake-banner", Static).update(
+        banner_widget.update(
             Panel(banner_text, title="Screen 1/5 — Forensic Intake", border_style="magenta")
+        )
+
+        kiro_gov = load_kiro_governance_summary(repo_path=session.repo_path)
+        kiro_table = Table(show_header=False, box=None, expand=True)
+        kiro_table.add_column("Contract", style="bold green", width=22)
+        kiro_table.add_column("Status", style="white")
+        kiro_table.add_row("Active Spec", f"[bold green]{kiro_gov.spec_label}[/]")
+        kiro_table.add_row(
+            "Steering Rules",
+            ", ".join(kiro_gov.steering_rules) if kiro_gov.steering_rules else "none",
+        )
+        kiro_table.add_row(
+            "Armed Hooks",
+            ", ".join(kiro_gov.armed_hooks) if kiro_gov.armed_hooks else "none",
+        )
+        self.query_one("#intake-kiro", Static).update(
+            Panel(kiro_table, title="Kiro Governance & Contracts", border_style="green")
         )
 
         if session.error_message:
@@ -850,11 +972,15 @@ class SanityGateScreen(Screen[None]):
 
     def refresh_from_session(self) -> None:
         """Render current synthesis code, budget meter, retry counter, and gate timings."""
-        if not self.is_mounted:
+        if not self.is_attached:
+            return
+        try:
+            gate_header = self.query_one("#gate-header", Static)
+        except NoMatches:
             return
         session = self.app.session
         mode_tag = " [OFFLINE REPLAY MODE]" if session.offline else ""
-        self.query_one("#gate-header", Static).update(
+        gate_header.update(
             Panel(
                 Text(
                     f"Synthesizing & Validating Reproducer (Two-Point + 3x HEAD Determinism Gate){mode_tag}",
@@ -991,7 +1117,11 @@ class LiveBisectScreen(Screen[None]):
 
     def refresh_from_session(self) -> None:
         """Populate any existing steps and update candidate range banner."""
-        if not self.is_mounted:
+        if not self.is_attached:
+            return
+        try:
+            bisect_range = self.query_one("#bisect-range", Static)
+        except NoMatches:
             return
         session = self.app.session
         total = len(session.spine_commits)
@@ -1001,7 +1131,7 @@ class LiveBisectScreen(Screen[None]):
         else:
             range_str = f"[0..{max(0, total - 1)}] ({total} remaining)"
 
-        self.query_one("#bisect-range", Static).update(
+        bisect_range.update(
             Panel(
                 Text(
                     f"Binary Search Range: {range_str}  |  ZERO LLM calls inside bisection loop",
@@ -1046,9 +1176,12 @@ class LiveBisectScreen(Screen[None]):
 
     def append_bisect_step(self, step: BisectStepView) -> None:
         """Append a live-streamed BisectStep row to the DataTable."""
-        if not self.is_mounted:
+        if not self.is_attached:
             return
-        table = self.query_one("#bisect-table", DataTable)
+        try:
+            table = self.query_one("#bisect-table", DataTable)
+        except NoMatches:
+            return
         self._add_step_row(table, step)
         range_str = f"[{step.low}..{step.high}] ({step.remaining} remaining)"
         self.query_one("#bisect-range", Static).update(
@@ -1063,10 +1196,14 @@ class LiveBisectScreen(Screen[None]):
         )
 
     def mark_verdict_ready(self) -> None:
-        if not self.is_mounted:
+        if not self.is_attached:
+            return
+        try:
+            status_widget = self.query_one("#bisect-status", Static)
+        except NoMatches:
             return
         session = self.app.session
-        self.query_one("#bisect-status", Static).update(
+        status_widget.update(
             f"[bold green]Culprit exhumed: {session.culprit_sha[:8]} ({session.culprit_sha}) — Archaeologist verdict ready![/]"
         )
         self.query_one("#to-verdict-btn", Button).disabled = False
@@ -1108,7 +1245,11 @@ class VerdictScreen(Screen[None]):
         self.refresh_from_session()
 
     def refresh_from_session(self) -> None:
-        if not self.is_mounted:
+        if not self.is_attached:
+            return
+        try:
+            verdict_banner = self.query_one("#verdict-banner", Static)
+        except NoMatches:
             return
         session = self.app.session
         verdict = session.culprit_verdict
@@ -1123,7 +1264,7 @@ class VerdictScreen(Screen[None]):
             f"  |  LLM Calls Used: {session.budget.calls_used}/{session.budget.max_calls}",
             style="bold green",
         )
-        self.query_one("#verdict-banner", Static).update(
+        verdict_banner.update(
             Panel(banner_text, title="Screen 4/5 — Forensic Verdict", border_style="red")
         )
 
@@ -1204,11 +1345,15 @@ class PatchModalScreen(ModalScreen[None]):
         self.refresh_modal()
 
     def refresh_modal(self) -> None:
-        if not self.is_mounted:
+        if not self.is_attached:
+            return
+        try:
+            modal_header = self.query_one("#patch-modal-header", Static)
+        except NoMatches:
             return
         session = self.app.session
         patch = session.revert_patch
-        self.query_one("#patch-modal-header", Static).update(
+        modal_header.update(
             Text("Screen 5/5 — Deterministic Revert Patch Preview", style="bold cyan")
         )
 
