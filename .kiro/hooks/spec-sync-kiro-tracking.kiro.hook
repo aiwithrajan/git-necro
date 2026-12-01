@@ -1,0 +1,18 @@
+{
+  "enabled": true,
+  "name": "Verify .kiro Spec Sync & Git Tracking",
+  "description": "Ensures .kiro/ specs, steering, and hooks remain unignored and tracked in Git whenever tasks or specs are updated.",
+  "version": "1",
+  "when": {
+    "type": "fileEdited",
+    "patterns": [
+      ".kiro/specs/forensic-debugger/tasks.md",
+      ".kiro/specs/forensic-debugger/requirements.md",
+      ".kiro/specs/forensic-debugger/design.md"
+    ]
+  },
+  "then": {
+    "type": "runCommand",
+    "command": "git check-ignore -q .kiro/ && exit 1 || git status --short .kiro/"
+  }
+}

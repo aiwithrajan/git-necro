@@ -1,0 +1,17 @@
+{
+  "enabled": true,
+  "name": "Run Property Tests on Core Edits",
+  "description": "Automatically executes pytest tests/test_properties.py whenever dag_plumbing.py or bisect_sandbox.py is edited to guarantee primary repo zero-mutation invariance.",
+  "version": "1",
+  "when": {
+    "type": "fileEdited",
+    "patterns": [
+      "src/git_necro/dag_plumbing.py",
+      "src/git_necro/bisect_sandbox.py"
+    ]
+  },
+  "then": {
+    "type": "runCommand",
+    "command": ".venv/bin/pytest tests/test_properties.py -v"
+  }
+}

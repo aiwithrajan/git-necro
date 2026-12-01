@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "git-necro"
+version = "0.1.0"
+description = "GitNecro: Forensic Time-Travel Debugger — Exhuming Culprit Commits from Raw .git/objects"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "pydantic>=2.7",
+    "pydantic-ai-slim[openai,anthropic,google]>=0.0.14",
+    "cryptography>=42,<49",
+    "rich>=13.7",
+    "textual>=0.80",
+    "textual-serve>=1.0",
+    "pytest>=8.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "hypothesis>=6.100",
+    "pytest-asyncio>=0.23",
+]
+
+[project.scripts]
+gitnecro = "git_necro.tui:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/git_necro"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
